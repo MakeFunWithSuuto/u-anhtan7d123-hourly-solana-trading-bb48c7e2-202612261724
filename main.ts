@@ -1,19 +1,18 @@
-// High-Beta Liquidation-Flush, 1H Panic & Rebound-to-Trend Promotion Solana 1H Bot
+// Volatility-Adaptive Sigma-Flush, Unextended Broad-Impulse & Trend-Promotion Solana 1H Bot
 // Deterministic, causal strategy for agent-fun/bars-replay/v1.
 //
-// Core architecture (4-State Market Cycle FSM):
-//   1) High-Beta Concentration: concentrates capital in the 4 highest-beta Solana assets
-//      (FARTCOIN, POPCAT, RAY, WIF; up to ~97.6% exposure at 24.4% per slot) where
-//      forced liquidation rebounds and impulse follow-through have the largest magnitude.
-//   2) Synchronized Flush & 1H Panic Reversion: enters on (a) deep 6h/12h basket flushes
-//      showing selloff deceleration/exhaustion, (b) broad washout bounce ignitions after
-//      deep 24h basket drawdowns, or (c) extreme 1h panic bars during market-wide selloffs.
-//      Strictly forbids isolated single-asset falling knives.
-//   3) Rebound-to-Trend Promotion: holds flush entries through the 12-16h mean-reversion
-//      horizon; if a rebound ignites into a broad multi-hour uptrend, promotes it to a
-//      wide-trail trend hold without paying round-trip exit/re-entry fees.
-//   4) CPPI Drawdown Governor & Minimal Compliance Probe: scales exposure smoothly under
-//      drawdown to prevent waterfall re-entries and guarantees >= 8 trades in quiet windows.
+// Core architecture:
+//   1) High-Beta 4-Slot Concentration: focuses capital on the 4 highest-beta Solana assets
+//      (FARTCOIN, POPCAT, RAY, WIF; up to 24.4% per slot) to maximize upside vs equal-weight B&H.
+//   2) Volatility-Adaptive Liquidation-Flush & 1H Panic Sleeve: scales flush thresholds by
+//      realized basket/asset volatility (sigma shocks) and applies inverse-volatility sizing
+//      so violent waterfall crashes automatically downscale instead of blowing up drawdown.
+//   3) Unextended 6/7 Fresh-Base Impulse Sleeve: catches broad synchronized upward ignitions
+//      (3h burst + strong bar IBS + >=6/7 green breadth) ONLY when launching from a flat or
+//      oversold 12h base (never chasing extended rallies), with tight failure control.
+//   4) Rebound-to-Trend Promotion: winning flush and impulse positions promote seamlessly into
+//      a wide-trail trend hold when sustained 6h uptrend confirms, capturing multi-day bull runs.
+//   5) CPPI Drawdown Governor & Minimal Compliance Probe: guarantees >= 8 trades and <25% DD.
 
 import {
   BPS,
@@ -40,7 +39,7 @@ const HIGH_BETA_PRIOR: Record<string, number> = {
   WETH: 0.79,
 };
 
-type Sleeve = 'flush' | 'promoted' | 'probe';
+type Sleeve = 'flush' | 'impulse' | 'promoted' | 'probe';
 
 interface SymData {
   opens: number[];
@@ -94,6 +93,21 @@ function retN(d: SymData, n: number): number | null {
   return then > 0 ? (d.closes[len - 1]! - then) / then : null;
 }
 
+function prevRealizedVol(d: SymData, lookback = 24): number {
+  // Excludes the most recent return so 1h shock z-score isn't diluted by itself
+  const end = d.rets.length - 1;
+  if (end < 3) return 0.009;
+  const start = Math.max(0, end - lookback);
+  let s2 = 0;
+  let cnt = 0;
+  for (let i = start; i < end; i++) {
+    const r = d.rets[i]!;
+    s2 += r * r;
+    cnt++;
+  }
+  return cnt >= 3 ? Math.max(0.004, Math.sqrt(s2 / cnt)) : 0.009;
+}
+
 function barIbs(d: SymData): number {
   const idx = d.closes.length - 1;
   if (idx < 0) return 0.5;
@@ -136,6 +150,7 @@ function safeBuyNotional(state: BarsState, symbol: string, desired: bigint, avai
 
 interface Candidate {
   symbol: string;
+  sleeve: Sleeve;
   score: number;
   weightBps: number;
 }
@@ -189,6 +204,7 @@ await runBars({
     const syms = state.hello.symbols.map((s) => s.symbol).filter((s) => fresh.has(s));
     const r0s: number[] = [];
     const r1s: number[] = [];
+    const r3s: number[] = [];
     const r6s: number[] = [];
     const r12s: number[] = [];
     const ibsList: number[] = [];
@@ -201,12 +217,14 @@ await runBars({
       const c = d.closes[idx]!;
       if (o > 0) r0s.push((c - o) / o);
       const r1 = retN(d, 1);
+      const r3 = retN(d, 3);
       const r6 = retN(d, 6);
       const r12 = retN(d, 12);
       if (r1 !== null) {
         r1s.push(r1);
         if (r1 > 0) green1h++;
       }
+      if (r3 !== null) r3s.push(r3);
       if (r6 !== null) r6s.push(r6);
       if (r12 !== null) r12s.push(r12);
       ibsList.push(barIbs(d));
@@ -214,7 +232,8 @@ await runBars({
 
     const medBar = median(r0s);
     const med1 = r1s.length > 0 ? median(r1s) : medBar;
-    const med6 = r6s.length > 0 ? median(r6s) : med1;
+    const med3 = r3s.length > 0 ? median(r3s) : med1;
+    const med6 = r6s.length > 0 ? median(r6s) : med3;
     const med12 = r12s.length > 0 ? median(r12s) : med6;
     const medIbs = median(ibsList);
     const breadthGreen = r1s.length > 0 ? green1h / r1s.length : 0.5;
@@ -222,13 +241,25 @@ await runBars({
     basketIdx = scoredBarCount === 1 ? 1.0 + medBar : basketIdx * (1.0 + med1);
     basketHist.push(basketIdx);
 
-    let peak24 = basketIdx;
-    for (let i = Math.max(0, basketHist.length - 24); i < basketHist.length; i++) {
-      if (basketHist[i]! > peak24) peak24 = basketHist[i]!;
+    let peak36 = basketIdx;
+    for (let i = Math.max(0, basketHist.length - 36); i < basketHist.length; i++) {
+      if (basketHist[i]! > peak36) peak36 = basketHist[i]!;
     }
-    const basketDd24 = peak24 > 0 ? (basketIdx - peak24) / peak24 : 0;
+    const basketDd36 = peak36 > 0 ? (basketIdx - peak36) / peak36 : 0;
 
-    // Select top-4 high-beta symbols (deterministic prior with fallback to universe order)
+    // Basket realized 1h volatility over up to 18 bars
+    let bVol = 0.008;
+    if (basketHist.length >= 6) {
+      let s2 = 0;
+      let cnt = 0;
+      for (let i = Math.max(1, basketHist.length - 18); i < basketHist.length; i++) {
+        const rr = (basketHist[i]! - basketHist[i - 1]!) / basketHist[i - 1]!;
+        s2 += rr * rr;
+        cnt++;
+      }
+      if (cnt > 0) bVol = Math.max(0.004, Math.sqrt(s2 / cnt));
+    }
+
     const highBetaOrder = [...syms].sort((a, b) => {
       const ba = HIGH_BETA_PRIOR[a] ?? 1.0;
       const bb = HIGH_BETA_PRIOR[b] ?? 1.0;
@@ -239,7 +270,7 @@ await runBars({
     const sells: SellInput[] = [];
     const sellingSyms = new Set<string>();
 
-    // 1. Exit / Promotion evaluation
+    // 1. Exits & Rebound/Impulse-to-Trend Promotion
     for (const [sym, pos] of state.positions) {
       const d = series.get(sym);
       if (d === undefined || !fresh.has(sym)) continue;
@@ -262,24 +293,36 @@ await runBars({
       const heldBars = batch.seq - meta.entrySeq;
 
       let shouldExit = false;
-      let hitStop = false;
+      let cooldown = 0;
 
       if (meta.sleeve === 'probe') {
         if (heldBars >= 1) shouldExit = true;
       } else if (meta.sleeve === 'flush') {
-        // Promote winning flush rebound into wide-trail trend hold when broad uptrend ignites
         if (heldBars >= 4 && pnlPct >= 0.035 && r6s.length >= 4 && med6 >= 0.015 && breadthGreen >= 0.57) {
           meta.sleeve = 'promoted';
-        } else if (pnlPct <= -0.075) {
+        } else if (pnlPct <= -0.070) {
           shouldExit = true;
-          hitStop = true;
-        } else if (meta.maxPnlPct >= 0.038 && ddFromPeak >= 0.018) {
+          cooldown = 6;
+        } else if (meta.maxPnlPct >= 0.035 && ddFromPeak >= 0.016) {
           shouldExit = true;
         } else if (heldBars >= 14) {
           shouldExit = true;
+          if (pnlPct < -0.035) cooldown = 6;
+        }
+      } else if (meta.sleeve === 'impulse') {
+        if (heldBars >= 5 && pnlPct >= 0.030 && r6s.length >= 4 && med6 >= 0.015) {
+          meta.sleeve = 'promoted';
+        } else if (pnlPct <= -0.035) {
+          shouldExit = true;
+          cooldown = 6;
+        } else if (meta.maxPnlPct >= 0.025 && ddFromPeak >= 0.015) {
+          shouldExit = true;
+        } else if (heldBars >= 9) {
+          shouldExit = true;
+          if (pnlPct < -0.020) cooldown = 6;
         }
       } else {
-        // Promoted trend: wide 5.5% trailing stop, protect breakeven floor
+        // Promoted trend: wide 5.5% trail with breakeven protection
         if (ddFromPeak >= 0.055 || pnlPct <= 0.005) {
           shouldExit = true;
         }
@@ -293,31 +336,44 @@ await runBars({
           max_slippage_bps: EXIT_SLIPPAGE_BPS,
         });
         sellingSyms.add(sym);
-        if (hitStop || pnlPct < -0.04) cooldownUntil.set(sym, batch.seq + 6);
+        if (cooldown > 0) cooldownUntil.set(sym, batch.seq + cooldown);
       }
     }
 
     const orders: OrderInput[] = sells.slice(0, state.hello.caps.max_orders_per_bar);
 
-    // CPPI Drawdown Governor
-    const ddScale = portDd >= 0.12 ? 0 : portDd >= 0.06 ? 0.50 : 1.0;
+    // CPPI Drawdown Governor + Inverse-Volatility Risk Scaling
+    const ddScale = portDd >= 0.11 ? 0 : portDd >= 0.05 ? 0.50 : 1.0;
+    const volScale = Math.min(1.0, Math.max(0.35, 0.0095 / bVol));
 
-    // 2. Entry scan (avoid late-window entries near end of a 72h sprint where fees can't amortize)
     const lateGuard = scoredBarCount >= 66 && scoredBarCount <= 72;
     const candidates: Candidate[] = [];
 
     if (ddScale > 0 && !lateGuard) {
+      // Volatility-normalized basket flush thresholds
+      const th6 = -Math.max(0.048, 2.2 * Math.sqrt(6) * bVol);
+      const th12 = -Math.max(0.068, 2.0 * Math.sqrt(12) * bVol);
+
       const basketDeepFlush =
-        ((r6s.length >= 4 && med6 <= -0.050) || (r12s.length >= 4 && med12 <= -0.068)) &&
-        (med1 >= -0.015 || medIbs >= 0.35);
+        ((r6s.length >= 4 && med6 <= th6) || (r12s.length >= 4 && med12 <= th12)) &&
+        (med1 >= -0.012 || medIbs >= 0.40);
 
       const bounceIgnition =
         scoredBarCount >= 6 &&
-        basketDd24 <= -0.052 &&
+        basketDd36 <= -0.050 &&
         (r12s.length < 4 || med12 <= 0.005) &&
         med1 >= 0.004 &&
         medIbs >= 0.62 &&
         breadthGreen >= 0.71;
+
+      // Fresh unextended broad impulse out of a flat/oversold base (>=6/7 green breadth)
+      const freshBaseImpulse =
+        r3s.length >= 4 &&
+        med3 >= 0.018 &&
+        (r12s.length < 4 || med12 <= 0.008) &&
+        med1 >= 0.005 &&
+        medIbs >= 0.65 &&
+        breadthGreen >= 0.85;
 
       for (const sym of syms) {
         if (!highBetaSet.has(sym)) continue;
@@ -327,14 +383,27 @@ await runBars({
         const d = series.get(sym)!;
         const r1 = retN(d, 1);
         const r6 = retN(d, 6);
-        const symPanic = r1 !== null && r1 <= -0.035 && med1 <= -0.010;
+        const pVol = prevRealizedVol(d, 24);
+        const symPanic = r1 !== null && r1 <= -Math.max(0.035, 3.0 * pVol) && med1 <= -0.010;
+        const betaPrior = HIGH_BETA_PRIOR[sym] ?? 1.0;
 
         if (basketDeepFlush || bounceIgnition || symPanic) {
           const dropScore = -(r6 ?? r1 ?? 0);
-          const betaPrior = HIGH_BETA_PRIOR[sym] ?? 1.0;
-          const score = 10 + dropScore * 5 + betaPrior;
-          const weightBps = Math.round(2440 * ddScale);
-          candidates.push({ symbol: sym, score, weightBps });
+          const scale = bounceIgnition ? ddScale : ddScale * volScale;
+          candidates.push({
+            symbol: sym,
+            sleeve: 'flush',
+            score: 20 + dropScore * 5 + betaPrior,
+            weightBps: Math.round(2440 * scale),
+          });
+        } else if (freshBaseImpulse) {
+          const momScore = retN(d, 3) ?? r1 ?? 0;
+          candidates.push({
+            symbol: sym,
+            sleeve: 'impulse',
+            score: 10 + momScore * 5 + betaPrior,
+            weightBps: Math.round(2440 * ddScale * volScale),
+          });
         }
       }
     }
@@ -360,7 +429,7 @@ await runBars({
       });
       const cNow = Number(state.close(cand.symbol) ?? 0n);
       posMeta.set(cand.symbol, {
-        sleeve: 'flush',
+        sleeve: cand.sleeve,
         entrySeq: batch.seq + 1,
         entryPrice: cNow,
         peakPrice: cNow,
@@ -370,7 +439,7 @@ await runBars({
       openSlots--;
     }
 
-    // 3. Minimal Anti-Idle Guardrail: ensure >= 8 filled trades inside a 72h window
+    // Minimal Anti-Idle Guardrail: guarantee >= 8 filled trades inside a 72h window
     if (
       filledTrades < 8 &&
       scoredBarCount >= 54 &&
