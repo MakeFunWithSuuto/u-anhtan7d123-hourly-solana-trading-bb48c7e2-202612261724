@@ -28,6 +28,12 @@ import {
 const ENTRY_SLIPPAGE_BPS = 300;
 const EXIT_SLIPPAGE_BPS = 500;
 const WEIGHT_BUFFER_BPS = 45n;
+const MAX_SLOT_WEIGHT_BPS = 2440;
+const MAX_IMPACT_BPS = 35n;
+const MIN_REQUIRED_TRADES = 8;
+const PROBE_NOTIONAL_UNITS = 15_000_000n;
+const LATE_ENTRY_START_BAR = 66;
+const LATE_ENTRY_END_BAR = 72;
 
 const HIGH_BETA_PRIOR: Record<string, number> = {
   FARTCOIN: 1.24,
@@ -346,7 +352,7 @@ await runBars({
     const ddScale = portDd >= 0.11 ? 0 : portDd >= 0.05 ? 0.50 : 1.0;
     const volScale = Math.min(1.0, Math.max(0.35, 0.0095 / bVol));
 
-    const lateGuard = scoredBarCount >= 66 && scoredBarCount <= 72;
+    const lateGuard = scoredBarCount >= LATE_ENTRY_START_BAR && scoredBarCount <= LATE_ENTRY_END_BAR;
     const candidates: Candidate[] = [];
 
     if (ddScale > 0 && !lateGuard) {
@@ -394,7 +400,7 @@ await runBars({
             symbol: sym,
             sleeve: 'flush',
             score: 20 + dropScore * 5 + betaPrior,
-            weightBps: Math.round(2440 * scale),
+            weightBps: Math.round(MAX_SLOT_WEIGHT_BPS * scale),
           });
         } else if (freshBaseImpulse) {
           const momScore = retN(d, 3) ?? r1 ?? 0;
@@ -402,7 +408,7 @@ await runBars({
             symbol: sym,
             sleeve: 'impulse',
             score: 10 + momScore * 5 + betaPrior,
-            weightBps: Math.round(2440 * ddScale * volScale),
+            weightBps: Math.round(MAX_SLOT_WEIGHT_BPS * ddScale * volScale),
           });
         }
       }
@@ -419,7 +425,7 @@ await runBars({
       const notional = safeBuyNotional(state, cand.symbol, desired, availCash);
       if (notional === 0n) continue;
       const imp = state.impactBps(cand.symbol, notional);
-      if (imp !== null && imp > 35n) continue;
+      if (imp !== null && imp > MAX_IMPACT_BPS) continue;
 
       orders.push({
         side: 'buy',
@@ -441,7 +447,7 @@ await runBars({
 
     // Minimal Anti-Idle Guardrail: guarantee >= 8 filled trades inside a 72h window
     if (
-      filledTrades < 8 &&
+      filledTrades < MIN_REQUIRED_TRADES &&
       scoredBarCount >= 54 &&
       probeSymbol === null &&
       orders.length < state.hello.caps.max_orders_per_bar &&
@@ -459,7 +465,7 @@ await runBars({
         }
       }
       if (bestSym !== null) {
-        const probeNotional = safeBuyNotional(state, bestSym, 15_000_000n, availCash);
+        const probeNotional = safeBuyNotional(state, bestSym, PROBE_NOTIONAL_UNITS, availCash);
         if (probeNotional > 0n) {
           orders.push({
             side: 'buy',
